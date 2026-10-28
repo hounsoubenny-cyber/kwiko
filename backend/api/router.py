@@ -363,8 +363,8 @@ async def _generate_reponse(llm_manager, texte: str, faqs_trouvees: list[dict]) 
 # AUTH
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/auth/signup", status_code=status.HTTP_201_CREATED)
+@limiter.limit(f"{LIMITE}/minute")
 async def signup(
     request: Request,
     data: SignupRequest,
@@ -388,8 +388,8 @@ async def signup(
         "token_type": "bearer"
     }
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/auth/login")
+@limiter.limit(f"{LIMITE}/minute")
 async def login(
     request: Request,
     data: LoginRequest,
@@ -410,8 +410,8 @@ async def login(
 # FAQS
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/faqs", status_code=status.HTTP_201_CREATED)
+@limiter.limit(f"{LIMITE}/minute")
 async def create_faq(
     request: Request,
     data: FAQCreateRequest,
@@ -456,8 +456,8 @@ async def create_faq(
         "success": True
     }
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/faqs/list")
+@limiter.limit(f"{LIMITE}/minute")
 async def list_faqs(
     request: Request,
     data: GlobalData,
@@ -476,8 +476,8 @@ async def list_faqs(
 # CLIENT
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/client/me")
+@limiter.limit(f"{LIMITE}/minute")
 async def me(
     request: Request,
     data: GetClientData
@@ -501,8 +501,8 @@ async def me(
 # CONTACT
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/contacts/get")
+@limiter.limit(f"{LIMITE}/minute")
 async def get_contact(
     request: Request,
     data: GetContactData,
@@ -528,8 +528,8 @@ async def get_contact(
         "client": contact.client.model_dump()
     }        
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/contacts/list")
+@limiter.limit(f"{LIMITE}/minute")
 async def list_contact(
     request: Request,
     data: GetContactData,
@@ -548,8 +548,8 @@ async def list_contact(
 # MESSAGES
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/messages/get")
+@limiter.limit(f"{LIMITE}/minute")
 async def get_message(
     request: Request,
     data: GetMessageData,
@@ -619,8 +619,8 @@ async def manage_message(request: Request):
 # REFRESH TOKEN
 # =============================================================================
 
-@limiter.limit(f"{LIMITE}/minute")
 @router.post("/token/refresh")
+@limiter.limit(f"{LIMITE}/minute")
 async def _refresh_token(
     request: Request,
     data: RefreshTokenData
