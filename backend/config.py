@@ -64,6 +64,10 @@ JWT_SECRET_KEY = getenv_required(
 JWT_ALGORITHM = "HS256"
 JWT_EXP_MINUTES = int(os.getenv("KWIKO_JWT_EXP_MINUTES", "60"))
 JWT_NOT_BEFORE_SECONDS = 0
+# Refresh : un token expiré depuis moins de TOKEN_REFRESH_GRACE secondes peut être renouvelé ;
+# une session (depuis le vrai login) ne peut pas dépasser TOKEN_MAX_SESSION secondes.
+TOKEN_REFRESH_GRACE = int(os.getenv("KWIKO_TOKEN_REFRESH_GRACE_MINUTES", "30")) * 60
+TOKEN_MAX_SESSION = int(os.getenv("KWIKO_TOKEN_MAX_SESSION_HOURS", "12")) * 3600
 LIMITE = 20
 
 # =============================================================================
@@ -87,3 +91,16 @@ ALLOWED_ORIGINS = [
 ]
 
 WHATSAPP_VERIFY_TOKEN = os.getenv("KWIKO_WHATSAPP_VERIFY_TOKEN", "un-secret-que-tu-choisis")
+# "App Secret" de l'app Meta : sert à vérifier la signature X-Hub-Signature-256 des webhooks.
+# Plusieurs apps Meta (une par client) : sépare les secrets par des virgules.
+# Si défini, tout POST /webhook non signé (ou mal signé) est rejeté. Vide = pas de vérification (à éviter en prod).
+WHATSAPP_APP_SECRET = os.getenv("KWIKO_WHATSAPP_APP_SECRET", "")
+
+# Reverse proxy : uvicorn ne croit X-Forwarded-For que s'il vient de ces IP (défaut : le proxy local, ex. nginx/Caddy
+# sur le même VPS). Mets l'IP du proxy, ou "*" UNIQUEMENT si l'API n'est joignable que via le proxy (ex. Hugging Face).
+FORWARDED_ALLOW_IPS = os.getenv("KWIKO_FORWARDED_ALLOW_IPS", "127.0.0.1")
+
+# Recherche FAQ : distance L2 maximale pour qu'une FAQ soit jugée pertinente (vide = pas de seuil).
+# À calibrer avec ton modèle d'embedding sur de vraies questions (voir les distances loguées).
+_rag_max = os.getenv("KWIKO_RAG_MAX_DISTANCE", "").strip()
+RAG_MAX_DISTANCE = float(_rag_max) if _rag_max else None

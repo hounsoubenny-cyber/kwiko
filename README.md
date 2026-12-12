@@ -176,6 +176,24 @@ KWIKO_JWT_EXP_MINUTES=60
 # Webhook WhatsApp — doit correspondre exactement à ce que vous saisissez
 # dans la configuration du webhook sur Meta for Developers
 KWIKO_WHATSAPP_VERIFY_TOKEN=un-secret-que-tu-choisis
+
+# Signature des webhooks Meta (X-Hub-Signature-256) : "App Secret" de l'app Meta.
+# Plusieurs apps Meta -> secrets séparés par des virgules. Vide = webhooks NON vérifiés (à éviter en prod).
+KWIKO_WHATSAPP_APP_SECRET=
+
+# Sessions : un token expiré depuis moins de N minutes peut être renouvelé (refresh) ;
+# une session (depuis la vraie connexion) ne peut pas dépasser N heures, même en renouvelant.
+KWIKO_TOKEN_REFRESH_GRACE_MINUTES=30
+KWIKO_TOKEN_MAX_SESSION_HOURS=12
+
+# Reverse proxy (nginx, Caddy, Hugging Face...) : IP dont uvicorn croit X-Forwarded-For pour connaître l'IP
+# réelle du visiteur (sinon le rate limit voit l'IP du proxy pour tout le monde). Défaut : proxy local.
+# "*" uniquement si l'API n'est joignable QUE via le proxy (sinon n'importe qui peut falsifier son IP).
+KWIKO_FORWARDED_ALLOW_IPS=127.0.0.1
+
+# Recherche FAQ : distance L2 maximale pour qu'une FAQ soit jugée pertinente (vide = pas de seuil).
+# À calibrer : les distances sont affichées dans les logs ("[rag] ... distances=[...]").
+KWIKO_RAG_MAX_DISTANCE=
 ```
 
 ⚠️ **Ne commitez jamais votre `.env`** — ajoutez-le à `.gitignore`. En production, changez impérativement `KWIKO_JWT_SECRET` (la valeur par défaut n'est utilisable qu'en développement).
@@ -264,11 +282,18 @@ En résumé : `test_backend.py` valide que le code est correct rapidement et à 
 
 - `password_hash` est explicitement exclu des sérialisations (`exclude=True` sur le champ) — bonne pratique déjà en place.
 - Le mécanisme d'auth (email + password envoyés en clair à **chaque** requête protégée, en plus du token) implique que le mot de passe transite sur le réseau bien plus souvent qu'avec un schéma classique "token seul dans un header" — à n'utiliser qu'en HTTPS strict.
-- **`POST /webhook` n'est actuellement authentifié par rien** : le `verify_token` ne s'applique qu'à la vérification initiale (`GET /webhook`, une seule fois côté Meta), jamais aux messages entrants réels. N'importe qui connaissant l'URL du webhook et un `phone_number_id` déjà enregistré pourrait donc envoyer un faux payload et le faire traiter comme un vrai message client. La protection standard côté Meta est la vérification de la signature `X-Hub-Signature-256` (HMAC calculé avec l'**App Secret** de l'app Meta du client) — non implémentée pour l'instant. Voir la section Limitations ci-dessous.
+- **`POST /webhook`** : le `verify_token` ne s'applique qu'à la vérification initiale (`GET /webhook`), pas aux messages entrants. La signature `X-Hub-Signature-256` (HMAC avec l'**App Secret** de l'app Meta) est vérifiée **si `KWIKO_WHATSAPP_APP_SECRET` est défini** (plusieurs secrets possibles, séparés par des virgules). Sans cette variable, n'importe qui connaissant l'URL et un `phone_number_id` peut envoyer un faux message (et consommer ton quota LLM) : un avertissement s'affiche au démarrage.
+- **Tokens** : l'expiration est vérifiée sur toutes les routes protégées. `/token/refresh` vérifie la signature, accepte un token expiré depuis moins de `KWIKO_TOKEN_REFRESH_GRACE_MINUTES`, refuse toute session de plus de `KWIKO_TOKEN_MAX_SESSION_HOURS` (le claim `auth_time`, instant du vrai login, est recopié à chaque refresh) et contrôle que le token appartient bien au compte `email` demandé.
+- **Fichiers** : le nom d'entreprise saisi à l'inscription ne sert plus à fabriquer le chemin de l'index FAISS (nom nettoyé + hash de l'email, toujours dans `INDEX_DIR`) ; les fichiers du build React passent par `safe_file()` ; l'ancien `GET /api/close` (arrêt du serveur sans authentification) a été supprimé.
+- **IP réelle & rate limit** : `uvicorn` lit `X-Forwarded-For` seulement depuis `KWIKO_FORWARDED_ALLOW_IPS` ; derrière un reverse proxy, configure cette variable, sinon tous les visiteurs partagent l'IP du proxy (et le même quota de 20 requêtes/minute).
+- `index_path` (chemin serveur) n'est plus renvoyé au navigateur ; `whatsapp_token` n'est renvoyé que par `/client/me` (le dashboard l'affiche masqué). Il reste stocké en clair en base : à chiffrer pour un usage commercial.
 
 ## Limitations connues / pistes d'amélioration
 
-- **Pas de vérification de signature sur le webhook** (`X-Hub-Signature-256`) : à ce stade, `POST /webhook` fait confiance à tout payload reçu qui ressemble à un message WhatsApp valide, sans vérifier qu'il provient réellement de Meta. Pour corriger : stocker l'App Secret de chaque client en base (nouveau champ), puis recalculer et comparer le HMAC du body reçu avant tout traitement. Accepté comme limitation connue pour la portée actuelle du projet (pas de données sensibles en jeu), à traiter en priorité avant tout usage commercial réel.
+- **Signature du webhook** : vérifiée avec une liste globale d'App Secrets (`KWIKO_WHATSAPP_APP_SECRET`). Avec beaucoup de clients ayant chacun leur app Meta, l'étape suivante est de stocker l'App Secret de chaque client en base et de ne vérifier que le bon.
+- **Seuil de pertinence RAG** : la recherche renvoie toujours les 3 FAQ les plus proches ; `KWIKO_RAG_MAX_DISTANCE` permet d'écarter les FAQ hors sujet, mais il reste à calibrer sur de vraies questions.
+- Le webhook traite le message (LLM + envoi) avant de répondre `200` à Meta : à passer en tâche de fond pour éviter les relances de Meta quand le LLM est lent.
+- L'ajout de FAQ n'est pas atomique (base + index FAISS) et l'écriture de l'index n'est pas verrouillée.
 - Le MVP ne traite que les messages **texte** WhatsApp (images/audio ignorés, cf. `_handle_single_message`).
 - Un seul utilisateur par entreprise (pas de gestion d'équipe/rôles).
 - Pas de réponse manuelle possible depuis le dashboard (l'IA répond seule, ou le message reste sans réponse en cas d'échec du LLM).

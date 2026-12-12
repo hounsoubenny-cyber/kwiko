@@ -7,9 +7,13 @@ Created on Mon Jul 20 20:13:44 2026
 """
 
 import os
+import re
 import sys
+import json
+import hmac
 import faiss
 import asyncio
+import hashlib
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, status, HTTPException, Request, Query
@@ -19,7 +23,7 @@ sys.path.insert(1, os.path.dirname(os.path.abspath(os.path.join(__file__, "..", 
 from kwiko.backend.core.rag_engine import RAGEngine, create_default_index
 from kwiko.backend.core.llm_manager import LLMManager, create_message, IAUnavailableError
 from kwiko.backend.core.db_manager import DBManager, Direction, Contact, Client, Message, FAQ
-from kwiko.backend.utils.jwt_utils import create_token, verify_token
+from kwiko.backend.utils.jwt_utils import create_token, verify_token, verify_token_for_refresh
 from kwiko.backend.utils.cryto_utils import checkpw, hashpw
 from kwiko.backend.utils.limiter import limiter
 from kwiko.backend.api.whatsapp_client import send_message
@@ -31,7 +35,9 @@ from kwiko.backend.config import (
     INDEX_DIR,
     DB_URL, EMBEDDING_MODEL,
     DMODEL, LIMITE,
-    WHATSAPP_VERIFY_TOKEN
+    WHATSAPP_VERIFY_TOKEN, WHATSAPP_APP_SECRET,
+    TOKEN_REFRESH_GRACE, TOKEN_MAX_SESSION,
+    RAG_MAX_DISTANCE,
 )
 
 router = APIRouter()
@@ -100,8 +106,28 @@ def get_llm() -> LLMManager:
         LLM_MANAGER = LLMManager()
     return LLM_MANAGER
 
+_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+
 def _create_index_path(email, entreprise_name):
-    return os.path.join(INDEX_DIR, f"{entreprise_name}_{email}.faiss")
+    """Chemin du fichier d'index FAISS d'un client.
+
+    `entreprise_name` vient d'un formulaire PUBLIC (inscription) : on ne garde que [A-Za-z0-9._-]
+    (plus de "/", de ".." ni de chemin absolu) et on ajoute un hash de l'email, unique par compte,
+    pour qu'aucun nom ne puisse viser le fichier d'un autre client. Le résultat doit rester dans INDEX_DIR.
+    """
+    slug = _UNSAFE_CHARS.sub("_", str(entreprise_name).strip()).strip("._-")[:40] or "client"
+    digest = hashlib.sha256(str(email).strip().encode("utf-8")).hexdigest()[:16]
+    base = os.path.abspath(INDEX_DIR)
+    path = os.path.abspath(os.path.join(base, f"{slug}_{digest}.faiss"))
+    if os.path.dirname(path) != base:
+        raise ValueError("Chemin d'index invalide")
+    return path
+
+def _client_public(client: Client, with_token: bool = False) -> dict:
+    """Client tel qu'il est renvoyé au navigateur : jamais le chemin serveur de l'index (`index_path`),
+    ni le token Meta sauf là où le dashboard l'affiche (/client/me)."""
+    exclude = {"index_path"} if with_token else {"index_path", "whatsapp_token"}
+    return client.model_dump(exclude=exclude)
 
 def split_and_validate_faq(faqs_str: str) -> list[dict]:
     if faqs_str is None:
@@ -137,7 +163,7 @@ async def get_client(
     token:str | None = None, 
     check_token: bool = False,
     checkpassword: bool = True,
-    verify_exp: bool = False
+    verify_exp: bool = True
 ) -> Client:
     client = await db_manager.get_client_by_email(data.email.strip())
     if not client:
@@ -172,48 +198,50 @@ async def create_client(
     db_manager: DBManager,
     rag_manager: RAGEngine,
 ):
-    if await db_manager.check_mail_exists(data.email):
-        raise HTTPException(
-            status_code=status.HTTP_406_NOT_ACCEPTABLE,
-            detail={"message": "Email existant"}
-        )
-        
-    existing = await db_manager.get_client_by_whatsapp_phone_number_id(
-        data.whatsapp_phone_number_id.strip()
-    )
-    if existing:
-        raise HTTPException(
-            status_code=status.HTTP_406_NOT_ACCEPTABLE,
-            detail={"message": "Ce numéro WhatsApp Business est déjà associé à un autre compte Kwiko"}
-        )
-    index_path = _create_index_path(
-        email=data.email,
-        entreprise_name=data.entreprise_name
-    )
-    client = await db_manager.create_client(
-        index_path=index_path,
-        entreprise_name=data.entreprise_name,
-        email=data.email.strip(),
-        embedding_dim=DMODEL,
-        whatsapp_phone_number_id=data.whatsapp_phone_number_id,
-        whatsapp_token=data.whatsapp_token,
-        password_hash=hashpw(password=data.password).decode(),
-    )
-    faqs_str = data.faqs
-    index_faiss = None
-    if faqs_str:
+    email = data.email.strip()
+    phone_number_id = data.whatsapp_phone_number_id.strip()
+
+    # Tout ce qui peut être refusé est vérifié AVANT de créer quoi que ce soit : sinon une FAQ
+    # invalide laissait un compte créé (et l'email "déjà pris" au second essai).
+    faqs = []
+    if data.faqs:
         try:
-            faqs = split_and_validate_faq(faqs_str=faqs_str)
+            faqs = split_and_validate_faq(faqs_str=data.faqs)
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_406_NOT_ACCEPTABLE,
                 detail={"message": "Format FAQ invalide", "error": str(e)}
             )
+
+    if await db_manager.check_mail_exists(email):
+        raise HTTPException(
+            status_code=status.HTTP_406_NOT_ACCEPTABLE,
+            detail={"message": "Email existant"}
+        )
+
+    existing = await db_manager.get_client_by_whatsapp_phone_number_id(phone_number_id)
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_406_NOT_ACCEPTABLE,
+            detail={"message": "Ce numéro WhatsApp Business est déjà associé à un autre compte Kwiko"}
+        )
+    index_path = _create_index_path(email=email, entreprise_name=data.entreprise_name)
+    client = await db_manager.create_client(
+        index_path=index_path,
+        entreprise_name=data.entreprise_name,
+        email=email,
+        embedding_dim=DMODEL,
+        whatsapp_phone_number_id=phone_number_id,
+        whatsapp_token=data.whatsapp_token,
+        password_hash=hashpw(password=data.password).decode(),
+    )
+    index_faiss = None
+    if faqs:
         questions = [faq["question"] for faq in faqs]
         responses = [faq["response"] for faq in faqs]
         faqs_db = await db_manager.create_faqs(
-            questions=questions, 
-            responses=responses, 
+            questions=questions,
+            responses=responses,
             client_id=client.id,
         )
         ids = [int(faq.id) for faq in faqs_db]
@@ -228,7 +256,7 @@ async def create_client(
             id=client.id,
             name="client",
         )
-    
+
     return {"client": client, "index_faiss": index_faiss}
 
 async def _manage_message(entries: list, db_manager, llm_manager, rag_engine) -> None:
@@ -331,7 +359,12 @@ async def _search_faqs(db_manager, rag_engine, client, texte: str) -> list[dict]
         index = rag_engine.load_index(client.index_path)
         distances, ids = await asyncio.to_thread(rag_engine.search, index, texte, 3)
 
-        faq_ids = [int(i) for i in ids if int(i) != -1]  # -1 = "pas assez de vecteurs dans l'index"
+        print(f"[rag] client={client.id} distances={[round(float(d), 3) for d in distances]}")
+        faq_ids = [
+            int(i) for d, i in zip(distances, ids)
+            if int(i) != -1  # -1 = "pas assez de vecteurs dans l'index"
+            and (RAG_MAX_DISTANCE is None or float(d) <= RAG_MAX_DISTANCE)  # trop loin = hors sujet
+        ]
         if not faq_ids:
             return []
 
@@ -491,7 +524,7 @@ async def me(
         checkpassword=True
     )
     return {
-            "client": client.model_dump(),
+            "client": _client_public(client, with_token=True),
             "faqs": [f.model_dump() for f in client.faqs],
             "contact": [c.model_dump() for c in client.contacts],
             "messages": [m.model_dump() for m in client.messages]
@@ -525,7 +558,7 @@ async def get_contact(
     return {
         "contact": contact.model_dump(),
         "messages": [m.model_dump() for m in contact.messages],
-        "client": contact.client.model_dump()
+        "client": _client_public(contact.client)
     }        
 
 @router.post("/contacts/list")
@@ -571,7 +604,7 @@ async def get_message(
     
     return {
         "message": message.model_dump(),
-        "client": message.client.model_dump(),
+        "client": _client_public(message.client),
         "contact": message.contact.model_dump()
     }
 
@@ -601,10 +634,28 @@ async def verify_webhook(
  
     raise HTTPException(status_code=403, detail="Verification failed")
 
+def _meta_signature_ok(raw_body: bytes, header: str | None) -> bool:
+    """Vérifie X-Hub-Signature-256 (HMAC-SHA256 du corps brut avec l'App Secret de l'app Meta).
+    KWIKO_WHATSAPP_APP_SECRET peut contenir plusieurs secrets séparés par des virgules (une app Meta
+    par client) : la signature est valide si elle correspond à l'un d'eux. Vide = pas de vérification."""
+    secrets = [x.strip() for x in WHATSAPP_APP_SECRET.split(",") if x.strip()]
+    if not secrets:
+        return True
+    if not header or not header.startswith("sha256="):
+        return False
+    received = header.removeprefix("sha256=")
+    return any(
+        hmac.compare_digest(hmac.new(sec.encode("utf-8"), raw_body, hashlib.sha256).hexdigest(), received)
+        for sec in secrets
+    )
+
 @router.post("/webhook")
 async def manage_message(request: Request):
+    raw = await request.body()
+    if not _meta_signature_ok(raw, request.headers.get("X-Hub-Signature-256")):
+        raise HTTPException(status_code=403, detail="Signature invalide")
     try:
-        data = await request.json()
+        data = json.loads(raw)
     except Exception as e:
         print(f"[webhook] Payload JSON invalide: {e}")
         return {"status": "ignored"}
@@ -625,27 +676,37 @@ async def _refresh_token(
     request: Request,
     data: RefreshTokenData
 ):
-    db_manager = get_db()
-    client = await get_client(
-        data, 
-        db_manager,
-        token=data.token,
-        checkpassword=False,
-        verify_exp=False,
-        check_token=True,
+    """Renouvelle le token. Le token présenté doit avoir une signature valide ET :
+      - être valide, ou expiré depuis au plus TOKEN_REFRESH_GRACE secondes (sinon 401 TOKEN_EXPIRED) ;
+      - venir d'une connexion de moins de TOKEN_MAX_SESSION secondes (sinon 401 SESSION_TOO_OLD) ;
+      - appartenir bien au compte `email` demandé (identité), toujours existant.
+    `auth_time` (instant du vrai login) est recopié : une chaîne de refresh ne dépasse jamais TOKEN_MAX_SESSION.
+    """
+    claims = verify_token_for_refresh(
+        data.token, key=JWT_SECRET_KEY,
+        grace_seconds=TOKEN_REFRESH_GRACE, max_session_seconds=TOKEN_MAX_SESSION,
+        algorithm=JWT_ALGORITHM,
     )
+    db_manager = get_db()
+    client = await get_client(data, db_manager, checkpassword=False)
+    if str(claims["sub"]) != str(client.id):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"message": "Token non appartenant au propriétaire légitime"}
+        )
     token = create_token(
         data={"username": str(client.id)},
         key=JWT_SECRET_KEY,
         exp=JWT_EXP_MINUTES,
         not_before=JWT_NOT_BEFORE_SECONDS,
         algorithm=JWT_ALGORITHM,
+        auth_time=claims.get("auth_time", claims.get("iat")),
     )
     return {
-        "id": client.id, 
-        "entreprise_name": client.entreprise_name, 
+        "id": client.id,
+        "entreprise_name": client.entreprise_name,
         "email": client.email,
-        "access_token": token, 
+        "access_token": token,
         "token_type": "bearer"
     }
 

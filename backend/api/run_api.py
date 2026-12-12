@@ -9,7 +9,7 @@ Created on Tue May 26 14:00:48 2026
 import os, sys
 sys.path.insert(1, os.path.dirname(os.path.abspath(os.path.join(__file__, "..", "..", ".."))))
 
-from kwiko.backend.api.main_api import start, app,close_api, close_api_atexit
+from kwiko.backend.api.main_api import start, app, shutdown_atexit
 from kwiko.backend.config import IP, PORT
 import signal
 import time
@@ -21,9 +21,7 @@ def run_api():
     thread, server = start(app, host=IP, port=PORT)
     thread.start()
     time.sleep(2)
-    TARGET = f'http://{IP}:{PORT}/api'
-    CLOSE_TARGET = TARGET + "/close"
-    close_api_atexit(CLOSE_TARGET)
+    shutdown_atexit()
     
     def signal_handler(sig, frame):
         print('Signal envoyé : ', sig)

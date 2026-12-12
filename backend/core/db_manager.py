@@ -79,11 +79,15 @@ class Contact(SQLModel, table=True):
     """Un client final qui écrit sur WhatsApp à une PME donnée."""
 
     __tablename__ = "contact"
-    __table_args__ = {"extend_existing": True}
+    # Un même numéro peut écrire à plusieurs PME : l'unicité est par (client, numéro), pas globale.
+    __table_args__ = (
+        sa.UniqueConstraint("client_id", "whatsapp_num", name="uq_contact_client_num"),
+        {"extend_existing": True},
+    )
 
     id: Optional[int] = Field(default=None, primary_key=True)
     client_id: int = Field(foreign_key="client.id", index=True)
-    whatsapp_num: str = Field(index=True, description="Numéro whatsapp", unique=True)
+    whatsapp_num: str = Field(index=True, description="Numéro whatsapp")
     name: Optional[str] = Field(default=None, description="Nom whatsapp du client")
     created_at: datetime = Field(default_factory=utcnow, description="Date de création")
     client: Client = Relationship(
@@ -186,6 +190,34 @@ class DBManager:
         self.engine = create_async_engine(self.db_url)
         async with self.engine.begin() as conn:
             await conn.run_sync(SQLModel.metadata.create_all)
+            await self._migrate_contact_unique(conn)
+
+    @staticmethod
+    async def _migrate_contact_unique(conn):
+        """Migration SQLite : les anciennes bases ont UNIQUE(whatsapp_num) seul sur `contact`, ce qui
+        empêche un même client final d'écrire à deux PME (le 2e message plantait). On reconstruit la table
+        avec UNIQUE(client_id, whatsapp_num) en conservant les lignes. Sans effet si déjà migrée."""
+        if conn.dialect.name != "sqlite":
+            return  # autre SGBD : migration à faire à la main (ALTER TABLE ... DROP CONSTRAINT)
+        legacy = False
+        for row in (await conn.exec_driver_sql("PRAGMA index_list('contact')")).fetchall():
+            if row[2]:  # index unique
+                cols = [c[2] for c in (await conn.exec_driver_sql(f"PRAGMA index_info('{row[1]}')")).fetchall()]
+                legacy = legacy or cols == ["whatsapp_num"]
+        if not legacy:
+            return
+        from sqlalchemy.schema import CreateTable
+        table = Contact.__table__
+        ddl = str(CreateTable(table).compile(dialect=conn.dialect))
+        assert ddl.lstrip().startswith("CREATE TABLE contact ")
+        await conn.exec_driver_sql(ddl.replace("CREATE TABLE contact ", "CREATE TABLE contact_new ", 1))
+        cols = ", ".join(c.name for c in table.columns)
+        await conn.exec_driver_sql(f"INSERT INTO contact_new ({cols}) SELECT {cols} FROM contact")
+        await conn.exec_driver_sql("DROP TABLE contact")
+        await conn.exec_driver_sql("ALTER TABLE contact_new RENAME TO contact")
+        for index in table.indexes:
+            await conn.run_sync(lambda c, ix=index: ix.create(c))
+        print("🔧 Migration DB : contact UNIQUE(client_id, whatsapp_num) appliquée.")
 
     @asynccontextmanager
     async def get_session(self):
