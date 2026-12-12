@@ -55,3 +55,6 @@ frontend/node_modules/
 
 # Fichier de test FAISS généré par rag_engine.py (__main__)
 backend/core/test_path
+
+# Vidéos et captures générées par demo/record_demo.py
+demo/output/

@@ -27,6 +27,13 @@ MODEL_CASCADE = [
 
 MAX_RETRIES_PER_MODEL = 3
 RETRY_DELAY = 1.0
+
+# Sortie structurée (optionnel) : au lieu de texte libre, le LLM est forcé d'appeler un outil dont les arguments
+# (reponse, faq_ids, info_trouvee) sont validés par Pydantic. Si la sortie est invalide, repli automatique sur le
+# mode texte classique. 0 = désactivé (défaut), 1 = activé.
+LLM_STRUCTURED = os.getenv("KWIKO_LLM_STRUCTURED", "0").strip().lower() in ("1", "true", "yes", "on")
+# Nombre d'essais (par appel) si le modèle produit un appel d'outil invalide, avant de se replier sur le mode texte.
+LLM_STRUCTURED_ATTEMPTS = int(os.getenv("KWIKO_LLM_STRUCTURED_ATTEMPTS", "2"))
 EMBEDDING_MODEL = os.path.abspath(
     os.path.join(
         BASEDIR,

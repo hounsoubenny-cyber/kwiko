@@ -114,6 +114,47 @@ function MainApp() {
     }
   }, [isAuthenticated, creds, refreshClientData]);
 
+  // Les messages WhatsApp arrivent côté serveur sans que le navigateur le sache : on recharge les données
+  // sans spinner à chaque changement de page, puis toutes les 20 s tant que l'onglet est visible.
+  const refreshClientDataSilently = useCallback(async () => {
+    if (!creds) return;
+    try {
+      setClientData(await getClientMeApi(creds));
+    } catch (err) {
+      console.error("Error refreshing client data:", err);
+    }
+  }, [creds]);
+
+  // À la déconnexion : retour à la page de connexion (et non à celle d'inscription d'où l'on venait), vue d'accueil
+  // pour la prochaine session, et données du compte précédent effacées (poste partagé).
+  const wasAuthenticated = React.useRef(false);
+  useEffect(() => {
+    if (wasAuthenticated.current && !isAuthenticated) {
+      setAuthView('login');
+      setCurrentView('dashboard');
+      setSelectedContactId(null);
+      setClientData(null);
+    }
+    wasAuthenticated.current = isAuthenticated;
+  }, [isAuthenticated]);
+
+  const isFirstSilentRefresh = React.useRef(true);
+  useEffect(() => {
+    if (!isAuthenticated || !creds) {
+      isFirstSilentRefresh.current = true;
+      return;
+    }
+    if (isFirstSilentRefresh.current) {
+      isFirstSilentRefresh.current = false; // le chargement initial est déjà fait par l'effet ci-dessus
+    } else {
+      refreshClientDataSilently();
+    }
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refreshClientDataSilently();
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, creds, currentView, refreshClientDataSilently]);
+
   const handleSelectContact = (contactId: number) => {
     setSelectedContactId(contactId);
     setCurrentView('contact-detail');

@@ -641,3 +641,121 @@ def test_webhook_accepts_signature_from_any_configured_secret(client, signup_pay
     raw = json.dumps(_payload_message(signup_payload["whatsapp_phone_number_id"], "22944", "wamid.MULTI", "horaires")).encode()
     assert client.post("/api/webhook", content=raw, headers=_signed(raw, "secret_app_B")).status_code == 200
     assert client.post("/api/webhook", content=raw, headers=_signed(raw, "secret_app_C")).status_code == 403
+
+
+# --- Sortie structurée du LLM (KWIKO_LLM_STRUCTURED) --------------------------------------------
+
+from types import SimpleNamespace
+
+import kwiko.backend.core.llm_manager as llm_mod
+
+
+def _tool_response(arguments: str, name: str = "repondre_au_client"):
+    call = SimpleNamespace(function=SimpleNamespace(name=name, arguments=arguments))
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+
+
+def _manager_with(monkeypatch, replies):
+    """LLMManager dont le client Groq est remplacé par une file de réponses (ou d'exceptions) prédéfinies."""
+    queue = list(replies)
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        r = queue.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(llm_mod.LLMManager, "_make_client", lambda self: fake)
+    monkeypatch.setattr(llm_mod, "RETRY_DELAY", 0)
+    return llm_mod.LLMManager(), calls
+
+
+def test_structured_output_is_validated_and_tool_is_forced(monkeypatch):
+    mgr, calls = _manager_with(monkeypatch, [_tool_response('{"reponse": " Ouvert 8h-19h ", "faq_ids": [1, 1, 2], "info_trouvee": true}')])
+    out = mgr.generate_structured("sys", "prompt")
+    assert out.reponse == "Ouvert 8h-19h" and out.faq_ids == [1, 2]          # espaces retirés, doublons retirés
+    assert calls[0]["tool_choice"] == {"type": "function", "function": {"name": "repondre_au_client"}}
+    assert calls[0]["tools"][0]["function"]["parameters"]["required"] == ["reponse", "info_trouvee"]
+
+
+def test_structured_info_not_found_clears_faq_ids(monkeypatch):
+    mgr, _ = _manager_with(monkeypatch, [_tool_response('{"reponse": "Je ne sais pas", "faq_ids": [3], "info_trouvee": false}')])
+    assert mgr.generate_structured("s", "p").faq_ids == []
+
+
+def test_structured_retries_then_succeeds(monkeypatch):
+    mgr, calls = _manager_with(monkeypatch, [_tool_response("{pas du json"), _tool_response('{"reponse": "ok", "info_trouvee": true}')])
+    assert mgr.generate_structured("s", "p").reponse == "ok" and len(calls) == 2
+
+
+@pytest.mark.parametrize("mauvaises", [
+    ['{"reponse": "", "info_trouvee": true}', '{"info_trouvee": true}'],               # vide / champ manquant
+    [Exception("400 tool_use_failed"), Exception("400 failed_generation")],            # erreurs Groq de génération d'outil
+])
+def test_structured_gives_up_with_clear_error(monkeypatch, mauvaises):
+    mgr, _ = _manager_with(monkeypatch, [_tool_response(m) if isinstance(m, str) else m for m in mauvaises])
+    with pytest.raises(llm_mod.StructuredOutputError):
+        mgr.generate_structured("s", "p")
+
+
+def test_structured_unrelated_error_is_not_swallowed(monkeypatch):
+    mgr, _ = _manager_with(monkeypatch, [Exception("401 invalid api key")])
+    with pytest.raises(Exception, match="401"):
+        mgr.generate_structured("s", "p")
+
+
+def test_text_mode_rotates_on_rate_limit_and_skips_decommissioned_model(monkeypatch):
+    ok = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=" bonjour ", tool_calls=None))])
+    mgr, calls = _manager_with(monkeypatch, [Exception("429 rate limit"), Exception("model foo has been decommissioned"), ok])
+    assert mgr.generate("s", "p") == "bonjour"
+    assert calls[0]["model"] == calls[1]["model"] != calls[2]["model"]      # 429 = même modèle ; décommissionné = suivant
+
+
+def _structured_setup(client, signup_payload, monkeypatch, generate_structured):
+    monkeypatch.setattr(router_mod, "LLM_STRUCTURED", True)
+    monkeypatch.setattr(client.app.state.llm_manager, "generate_structured", generate_structured, raising=False)
+    me = _signup(client, signup_payload)
+    return {"email": signup_payload["email"], "password": signup_payload["password"], "token": me["access_token"]}
+
+
+def _last_outgoing_faqs(client, creds, cid) -> list:
+    msgs = client.post("/api/contacts/get", json={**creds, "contact_id": cid}).json()["messages"]
+    sortant = [m for m in msgs if "entrant" not in str(m["direction"]).lower()][-1]
+    return json.loads(sortant["faqs_used"]) if sortant["faqs_used"] else []
+
+
+def test_router_structured_mode_keeps_only_faqs_really_used(client, signup_payload, monkeypatch, sent_whatsapp_messages):
+    prompts = []
+    def fake(system_prompt, prompt, max_tokens=1024):
+        prompts.append(prompt)
+        return llm_mod.ReponseKwiko(reponse="Ouvert de 8h à 18h.", faq_ids=[1, 99], info_trouvee=True)  # 99 = numéro inventé
+    creds = _structured_setup(client, signup_payload, monkeypatch, fake)
+    client.post("/api/webhook", json=_payload_message(signup_payload["whatsapp_phone_number_id"], "22955", "wamid.ST1", "horaires ?"))
+    assert "[1] Q:" in prompts[0]                                            # FAQ numérotées dans le prompt
+    assert sent_whatsapp_messages[-1]["texte"] == "Ouvert de 8h à 18h."
+    cid = client.post("/api/contacts/list", json={**creds, "contact_id": 0}).json()[0]["id"]
+    assert len(_last_outgoing_faqs(client, creds, cid)) == 1                                    # [99] ignoré, seule la FAQ n°1 est gardée
+
+
+def test_router_structured_info_not_found_stores_no_faq(client, signup_payload, monkeypatch, sent_whatsapp_messages):
+    fake = lambda s, p, max_tokens=1024: llm_mod.ReponseKwiko(reponse="Je n'ai pas cette info.", info_trouvee=False)
+    creds = _structured_setup(client, signup_payload, monkeypatch, fake)
+    client.post("/api/webhook", json=_payload_message(signup_payload["whatsapp_phone_number_id"], "22956", "wamid.ST2", "lune ?"))
+    cid = client.post("/api/contacts/list", json={**creds, "contact_id": 0}).json()[0]["id"]
+    assert _last_outgoing_faqs(client, creds, cid) == []
+
+
+def test_router_structured_failure_falls_back_to_text_mode(client, signup_payload, monkeypatch, sent_whatsapp_messages):
+    def broken(system_prompt, prompt, max_tokens=1024):
+        raise llm_mod.StructuredOutputError("JSON cassé")
+    _structured_setup(client, signup_payload, monkeypatch, broken)
+    client.post("/api/webhook", json=_payload_message(signup_payload["whatsapp_phone_number_id"], "22957", "wamid.ST3", "horaires ?"))
+    assert sent_whatsapp_messages[-1]["texte"] == "Réponse générée simulée pour les tests."   # generate() classique
+
+
+def test_structured_mode_is_off_by_default():
+    from kwiko.backend.config import LLM_STRUCTURED as defaut
+    assert defaut is False

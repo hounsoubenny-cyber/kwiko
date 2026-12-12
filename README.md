@@ -194,7 +194,28 @@ KWIKO_FORWARDED_ALLOW_IPS=127.0.0.1
 # Recherche FAQ : distance L2 maximale pour qu'une FAQ soit jugée pertinente (vide = pas de seuil).
 # À calibrer : les distances sont affichées dans les logs ("[rag] ... distances=[...]").
 KWIKO_RAG_MAX_DISTANCE=
+
+# Sortie structurée du LLM (optionnel, défaut 0). À 1, le modèle est forcé d'appeler un outil dont les arguments
+# (reponse, faq_ids, info_trouvee) sont validés par Pydantic : on sait alors quelles FAQ ont VRAIMENT servi et si
+# l'info a été trouvée. Sortie invalide -> N essais (KWIKO_LLM_STRUCTURED_ATTEMPTS, défaut 2) puis repli sur le texte libre.
+KWIKO_LLM_STRUCTURED=0
 ```
+
+### Démo vidéo et test de bout en bout (Playwright)
+
+`demo/demo_server.py` lance le **vrai** backend + le vrai frontend avec un LLM et un WhatsApp **simulés** (aucune clé,
+base temporaire). `demo/record_demo.py` y déroule tout le parcours (inscription, FAQ, messages WhatsApp, conversations,
+déconnexion, mauvais mot de passe, reconnexion), **vérifie chaque étape** et filme le tout.
+
+```bash
+cd frontend && npm ci && npm run build && cd ..      # le frontend doit être construit
+pip install playwright && python -m playwright install chromium
+python demo/record_demo.py            # vidéo desktop -> demo/output/kwiko-demo.webm (+ .mp4 si ffmpeg)
+python demo/record_demo.py --mobile   # format téléphone
+python demo/record_demo.py --fast     # test E2E rapide, sans pauses ni vidéo
+python demo/record_demo.py --url http://localhost:8000   # contre ton vrai serveur
+```
+Le dépôt doit s'appeler `kwiko` pour les imports `from kwiko.backend...` ; `demo_server.py` crée un alias tout seul sinon.
 
 ⚠️ **Ne commitez jamais votre `.env`** — ajoutez-le à `.gitignore`. En production, changez impérativement `KWIKO_JWT_SECRET` (la valeur par défaut n'est utilisable qu'en développement).
 

@@ -21,7 +21,9 @@ from pydantic import BaseModel
 
 sys.path.insert(1, os.path.dirname(os.path.abspath(os.path.join(__file__, "..", "..", ".."))))
 from kwiko.backend.core.rag_engine import RAGEngine, create_default_index
-from kwiko.backend.core.llm_manager import LLMManager, create_message, IAUnavailableError
+from kwiko.backend.core.llm_manager import (
+    LLMManager, create_message, create_message_structured, IAUnavailableError, StructuredOutputError,
+)
 from kwiko.backend.core.db_manager import DBManager, Direction, Contact, Client, Message, FAQ
 from kwiko.backend.utils.jwt_utils import create_token, verify_token, verify_token_for_refresh
 from kwiko.backend.utils.cryto_utils import checkpw, hashpw
@@ -37,7 +39,7 @@ from kwiko.backend.config import (
     DMODEL, LIMITE,
     WHATSAPP_VERIFY_TOKEN, WHATSAPP_APP_SECRET,
     TOKEN_REFRESH_GRACE, TOKEN_MAX_SESSION,
-    RAG_MAX_DISTANCE,
+    RAG_MAX_DISTANCE, LLM_STRUCTURED,
 )
 
 router = APIRouter()
@@ -329,14 +331,14 @@ async def _handle_single_message(msg: dict, client, wa_id: str, name: str | None
     )
 
     faqs_trouvees = await _search_faqs(db_manager, rag_engine, client, texte)
-    reponse = await _generate_reponse(llm_manager, texte, faqs_trouvees)
+    reponse, faqs_utilisees = await _generate_reponse(llm_manager, texte, faqs_trouvees)
 
     await db_manager.create_message(
         contact_id=contact.id,
         client_id=client.id,
         direction=Direction.SORTANT,
         contenu=reponse,
-        faqs_used=faqs_trouvees or None,
+        faqs_used=faqs_utilisees or None,
     )
 
     try:
@@ -378,15 +380,33 @@ async def _search_faqs(db_manager, rag_engine, client, texte: str) -> list[dict]
         return []
 
 
-async def _generate_reponse(llm_manager, texte: str, faqs_trouvees: list[dict]) -> str:
+async def _generate_reponse(llm_manager, texte: str, faqs_trouvees: list[dict]) -> tuple[str, list[dict]]:
+    """Renvoie (message à envoyer, FAQ réellement utilisées).
+
+    Mode texte (défaut) : la réponse est le texte libre du modèle ; toutes les FAQ trouvées sont comptées comme utilisées.
+    Mode structuré (KWIKO_LLM_STRUCTURED=1) : le modèle appelle un outil validé par Pydantic, ce qui dit lesquelles
+    des FAQ il a vraiment utilisées et s'il a trouvé l'information. Sortie invalide -> repli sur le mode texte.
+    """
+    indisponible = (
+        "Désolé, je ne peux pas répondre à votre question pour le moment. "
+        "Un membre de notre équipe reviendra vers vous rapidement."
+    )
+    if LLM_STRUCTURED:
+        system_prompt, prompt = create_message_structured(texte, faqs_trouvees)
+        try:
+            sortie = await asyncio.to_thread(llm_manager.generate_structured, system_prompt, prompt)
+            utilisees = [faqs_trouvees[n - 1] for n in sortie.faq_ids if 1 <= n <= len(faqs_trouvees)]  # numéros inventés ignorés
+            return sortie.reponse, utilisees
+        except IAUnavailableError:
+            return indisponible, []
+        except StructuredOutputError as e:
+            print(f"[llm] {e} -> repli sur le mode texte")
+
     system_prompt, prompt = create_message(texte, faqs_trouvees)
     try:
-        return await asyncio.to_thread(llm_manager.generate, system_prompt, prompt)
+        return await asyncio.to_thread(llm_manager.generate, system_prompt, prompt), faqs_trouvees
     except IAUnavailableError:
-        return (
-            "Désolé, je ne peux pas répondre à votre question pour le moment. "
-            "Un membre de notre équipe reviendra vers vous rapidement."
-        )
+        return indisponible, []
 
 # =============================================================================
 # ROUTES
