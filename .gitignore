@@ -52,3 +52,6 @@ backend/data/
 backend/model/
 frontend/node_modules/
 
+
+# Fichier de test FAISS généré par rag_engine.py (__main__)
+backend/core/test_path
